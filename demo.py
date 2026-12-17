@@ -20,6 +20,7 @@ import os
 import re
 import io
 import sys
+import html
 import json
 import time
 import wave
@@ -31,6 +32,8 @@ import asyncio
 import logging
 import subprocess
 import threading
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Optional, Literal
 
@@ -67,6 +70,10 @@ MAX_LISTEN_RETRIES = int(os.getenv("LISTEN_RETRIES", "1"))
 RESPONSE_HOLD_SEC = 8.0
 AUTO_UPDATE = os.getenv("AUTO_UPDATE", "false" if MOCK_HARDWARE else "true").lower() in ("1", "true", "yes")
 AUTO_UPDATE_INTERVAL_SEC = int(os.getenv("AUTO_UPDATE_INTERVAL_SEC", "60"))
+STARTUP_VOLUME_PCT = int(os.getenv("STARTUP_VOLUME_PCT", "90"))
+WIFI_AP_SSID = os.getenv("WIFI_AP_SSID", "Easibot-Setup")
+WIFI_AP_PASS = os.getenv("WIFI_AP_PASS", "easibot123")
+WIFI_AP_PORT = int(os.getenv("WIFI_AP_PORT", "8080"))
 
 TEMP_DIR = BASE_DIR / "temp_audio"
 TEMP_DIR.mkdir(exist_ok=True)
@@ -98,6 +105,10 @@ robot = {
     "mic_info": "Detecting...",
     "speaker_info": "Detecting...",
     "errors": {"WIFI": False, "BT": False, "MIC": False, "US": False, "AI": False},
+    "ap_mode": False,
+    "ap_ip": "10.42.0.1",
+    "ap_port": WIFI_AP_PORT,
+    "ap_status": "",
 }
 chat_history = []
 
@@ -381,25 +392,51 @@ def _find_bluetooth_source() -> Optional[str]:
     return None
 
 
-def _ensure_linux_speaker_ready():
-    """Ensures Bluetooth or USB/ALSA sink is selected, unmuted, and at 100% volume."""
+def force_set_volume(pct: int = STARTUP_VOLUME_PCT):
+    """Forcefully unmutes and sets PipeWire/PulseAudio/ALSA speaker volume to pct% (default 90%)."""
     if not sys.platform.startswith("linux"):
         return
+    pct = max(10, min(150, int(pct)))
+    vol_float = f"{pct / 100.0:.2f}"
+
+    if shutil.which("wpctl"):
+        try:
+            subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0"], stderr=subprocess.DEVNULL)
+            subprocess.run(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", vol_float], stderr=subprocess.DEVNULL)
+        except Exception:
+            pass
+
     if shutil.which("pactl"):
         try:
             sinks = subprocess.check_output(["pactl", "list", "short", "sinks"], text=True, stderr=subprocess.DEVNULL)
             lines = [l.split()[1] for l in sinks.splitlines() if len(l.split()) >= 2]
             bt_sinks = [s for s in lines if "bluez" in s]
-            target = bt_sinks[0] if bt_sinks else (lines[0] if lines else None)
-            if target:
-                subprocess.run(["pactl", "set-default-sink", target], stderr=subprocess.DEVNULL)
-                subprocess.run(["pactl", "set-sink-mute", target, "0"], stderr=subprocess.DEVNULL)
-                subprocess.run(["pactl", "set-sink-volume", target, "100%"], stderr=subprocess.DEVNULL)
-                robot["speaker_info"] = f"Bluetooth ({target[:18]})" if bt_sinks else f"System ({target[:18]})"
-                return
+            if bt_sinks:
+                subprocess.run(["pactl", "set-default-sink", bt_sinks[0]], stderr=subprocess.DEVNULL)
+                robot["speaker_info"] = f"Bluetooth ({bt_sinks[0][:18]})"
+            elif lines:
+                robot["speaker_info"] = f"System ({lines[0][:18]})"
+            for s in lines:
+                subprocess.run(["pactl", "set-sink-mute", s, "0"], stderr=subprocess.DEVNULL)
+                subprocess.run(["pactl", "set-sink-volume", s, f"{pct}%"], stderr=subprocess.DEVNULL)
         except Exception:
             pass
-    robot["speaker_info"] = "ALSA Speaker"
+
+    if shutil.which("amixer"):
+        for ctrl in ("Master", "PCM", "Speaker", "Headphone", "Digital"):
+            try:
+                subprocess.run(["amixer", "-q", "sset", ctrl, f"{pct}%", "unmute"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except Exception:
+                pass
+
+    log.info("🔊 System audio volume forced to %d%%", pct)
+
+
+def _ensure_linux_speaker_ready():
+    """Ensures Bluetooth or USB/ALSA sink is selected, unmuted, and at configured volume."""
+    if not sys.platform.startswith("linux"):
+        return
+    force_set_volume(STARTUP_VOLUME_PCT)
 
 
 def _chunk_rms(pcm_bytes: bytes) -> float:
@@ -774,12 +811,16 @@ class SimpleTFT:
             tot = max(1.0, robot["listen_total"])
             speech_act = robot["speech_active"]
             active_errs = sorted(k for k, v in robot["errors"].items() if v)
+            ap_mode = robot["ap_mode"]
+            ap_ip = robot["ap_ip"]
+            ap_port = robot["ap_port"]
+            ap_status = robot["ap_status"]
 
-        mode = "response" if hold_resp else "face"
+        mode = "ap" if (ap_mode and st == "idle") else ("response" if hold_resp else "face")
         blink = 1 if (mode == "face" and self.tick % 12 == 0 and st == "idle") else 0
         pulse = (self.tick % 2) if st == "speaking" else 0
         clock_str = time.strftime("%I:%M %p · %d %b").lstrip("0")
-        sig = (mode, st, emo, txt, q_txt, int(dist // 4) if dist > 0 else -1, lang, blink, pulse, rem, speech_act, clock_str, tuple(active_errs))
+        sig = (mode, st, emo, txt, q_txt, int(dist // 4) if dist > 0 else -1, lang, blink, pulse, rem, speech_act, clock_str, tuple(active_errs), ap_status)
 
         if not force and sig == self._last_signature:
             return
@@ -793,7 +834,17 @@ class SimpleTFT:
         d.rectangle([(0, 0), (320, 28)], fill=(22, 28, 44))
         d.line([(0, 28), (320, 28)], fill=(45, 55, 72), width=1)
 
-        if mode == "response":
+        if mode == "ap":
+            d.rounded_rectangle([(10, 36), (310, 230)], radius=10, fill=(22, 28, 44), outline=(245, 158, 11), width=2)
+            d.text((22, 46), "NO WIFI - AP SETUP MODE", fill=(245, 158, 11), font=self.font_md)
+            d.text((22, 78), f"1. WiFi: {WIFI_AP_SSID}", fill=(255, 255, 255), font=self.font_md)
+            d.text((22, 106), f"2. Pass: {WIFI_AP_PASS}", fill=(255, 255, 255), font=self.font_md)
+            url_str = f"http://{ap_ip}" if ap_port == 80 else f"http://{ap_ip}:{ap_port}"
+            d.text((22, 134), "3. Open in Browser:", fill=(148, 163, 184), font=self.font_sm)
+            d.text((22, 154), url_str, fill=(0, 212, 255), font=self.font_md)
+            if ap_status:
+                d.text((22, 194), ap_status[:34], fill=(72, 239, 128), font=self.font_sm)
+        elif mode == "response":
             eye_h = 8 if pulse else 12
             d.rounded_rectangle([(8, 14 - eye_h // 2), (15, 14 + eye_h // 2)], radius=2, fill=accent)
             d.rounded_rectangle([(18, 14 - eye_h // 2), (25, 14 + eye_h // 2)], radius=2, fill=accent)
@@ -827,7 +878,17 @@ class SimpleTFT:
             rw = len(right_str) * 6
         d.text((312 - rw, 8), right_str, fill=(0, 212, 255), font=self.font_xs)
 
-        if mode == "response":
+        if mode == "ap":
+            d.rounded_rectangle([(10, 36), (310, 230)], radius=10, fill=(22, 28, 44), outline=(245, 158, 11), width=2)
+            d.text((22, 46), "NO WIFI - AP SETUP MODE", fill=(245, 158, 11), font=self.font_md)
+            d.text((22, 78), f"1. WiFi: {WIFI_AP_SSID}", fill=(255, 255, 255), font=self.font_md)
+            d.text((22, 106), f"2. Pass: {WIFI_AP_PASS}", fill=(255, 255, 255), font=self.font_md)
+            url_str = f"http://{ap_ip}" if ap_port == 80 else f"http://{ap_ip}:{ap_port}"
+            d.text((22, 134), "3. Open in Browser:", fill=(148, 163, 184), font=self.font_sm)
+            d.text((22, 154), url_str, fill=(0, 212, 255), font=self.font_md)
+            if ap_status:
+                d.text((22, 194), ap_status[:34], fill=(72, 239, 128), font=self.font_sm)
+        elif mode == "response":
             # --- RESPONSE-BASED UI SCREEN (Full-screen clean reading layout!) ---
             y_cursor = 34
             if q_txt:
@@ -1139,7 +1200,193 @@ def run_voice_cycle(from_wake: bool = False, is_interrupt: bool = False, gen_id:
 
 
 # ==============================================================================
-# 8. GITHUB AUTO-UPDATE & MAIN ENTRY POINT
+# 8. WIFI AP CAPTIVE SETUP PORTAL (WHEN NO WIFI CONNECTION)
+# ==============================================================================
+_ap_httpd: Optional[ThreadingHTTPServer] = None
+_ap_lock = threading.Lock()
+
+
+def _run_nmcli(args: list) -> subprocess.CompletedProcess:
+    cmd = ["nmcli", *args]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0 and shutil.which("sudo"):
+        res = subprocess.run(["sudo", "-n", "nmcli", *args], capture_output=True, text=True)
+    return res
+
+
+def _scan_wifi_ssids() -> list:
+    if MOCK_HARDWARE or not shutil.which("nmcli"):
+        return [("HomeWiFi_Demo", "85"), ("Easibot_Lab", "62")]
+    _run_nmcli(["device", "wifi", "rescan"])
+    res = _run_nmcli(["-t", "-f", "SSID,SIGNAL", "device", "wifi", "list"])
+    seen, nets = set(), []
+    for line in (res.stdout or "").splitlines():
+        parts = line.split(":")
+        ssid = parts[0].strip() if parts else ""
+        sig = parts[1].strip() if len(parts) > 1 else ""
+        if ssid and ssid != WIFI_AP_SSID and ssid not in seen:
+            seen.add(ssid)
+            nets.append((ssid, sig))
+    return nets[:12]
+
+
+def _check_internet() -> bool:
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.settimeout(0.5)
+        s.connect(("8.8.8.8", 80))
+        s.close()
+        return True
+    except Exception:
+        return False
+
+
+def stop_wifi_ap_portal():
+    global _ap_httpd
+    with _ap_lock:
+        if _ap_httpd:
+            try:
+                threading.Thread(target=_ap_httpd.shutdown, daemon=True).start()
+            except Exception:
+                pass
+            _ap_httpd = None
+        if not MOCK_HARDWARE and shutil.which("nmcli"):
+            _run_nmcli(["connection", "down", "Hotspot"])
+            _run_nmcli(["connection", "delete", "Hotspot"])
+        with state_lock:
+            robot["ap_mode"] = False
+            robot["ap_status"] = ""
+
+
+def _connect_wifi_async(ssid: str, password: str):
+    with state_lock:
+        robot["ap_status"] = f"Connecting to {ssid[:20]}..."
+    log.info("AP Setup: Connecting to Wi-Fi SSID '%s'...", ssid)
+    stop_wifi_ap_portal()
+    time.sleep(1.5)
+
+    args = ["device", "wifi", "connect", ssid]
+    if password:
+        args += ["password", password]
+    res = _run_nmcli(args)
+    time.sleep(3.0)
+
+    if res.returncode == 0 and _check_internet():
+        log.info("✓ Connected to new Wi-Fi '%s'!", ssid)
+        set_error("WIFI", False)
+        with state_lock:
+            robot["ap_mode"] = False
+            robot["ap_status"] = ""
+            robot["reply_native"] = f"Wi-Fi connected: {ssid}!"
+        speak_text("Wi-Fi connected successfully!", "en")
+    else:
+        log.warning("Failed to connect to Wi-Fi '%s': %s", ssid, (res.stderr or res.stdout or "").strip())
+        with state_lock:
+            robot["ap_status"] = "Failed! Retry in browser."
+        start_wifi_ap_portal()
+
+
+class _WifiSetupHandler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
+
+    def _send_html(self, body: str, code: int = 200):
+        data = body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        nets = _scan_wifi_ssids()
+        chips = "".join(
+            f"<button type='button' class='net' onclick=\"document.getElementById('ssid').value='{html.escape(s, quote=True)}'\">"
+            f"{html.escape(s)} <small>({html.escape(sig)}%)</small></button>"
+            for s, sig in nets
+        ) or "<p class='sub'>No networks scanned yet. Enter SSID manually.</p>"
+
+        page = f"""<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>
+<title>Easibot Wi-Fi Setup</title><style>
+body{{background:#0b1120;color:#f1f5f9;font-family:system-ui,sans-serif;max-width:440px;margin:24px auto;padding:16px}}
+.card{{background:#162032;border:1px solid #26334d;border-radius:12px;padding:18px}}
+input,button{{width:100%;box-sizing:border-box;padding:11px;margin:6px 0;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#fff;font-size:15px}}
+button.go{{background:#00d4ff;color:#041226;font-weight:700;border:none;cursor:pointer;margin-top:10px}}
+.net{{background:#1e293b;color:#38bdf8;text-align:left;cursor:pointer;margin:4px 0}}
+.sub{{color:#94a3b8;font-size:13px}}
+</style></head><body><div class='card'>
+<h2>🤖 Easibot Wi-Fi Setup</h2>
+<p class='sub'>Select a Wi-Fi network or enter credentials below:</p>
+<div>{chips}</div>
+<form method='POST' action='/connect'>
+<input id='ssid' name='ssid' placeholder='Wi-Fi Name (SSID)' required>
+<input name='password' type='password' placeholder='Wi-Fi Password (blank if open)'>
+<button class='go' type='submit'>Connect Wi-Fi</button>
+</form>
+<form method='GET' action='/'><button type='submit'>🔄 Rescan Networks</button></form>
+</div></body></html>"""
+        self._send_html(page)
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length).decode("utf-8", errors="ignore")
+        form = urllib.parse.parse_qs(raw)
+        ssid = (form.get("ssid", [""])[0]).strip()
+        pwd = form.get("password", [""])[0]
+        if not ssid:
+            self._send_html("<h3>Missing SSID</h3><a href='/'>Back</a>", 400)
+            return
+        self._send_html(
+            f"<html><body style='background:#0b1120;color:#fff;font-family:system-ui;padding:24px'>"
+            f"<h2>Connecting Easibot to {html.escape(ssid)}...</h2>"
+            f"<p>Watch the Easibot TFT screen. If it fails, reconnect to {html.escape(WIFI_AP_SSID)}.</p></body></html>"
+        )
+        threading.Thread(target=_connect_wifi_async, args=(ssid, pwd), daemon=True).start()
+
+
+def start_wifi_ap_portal():
+    """Starts NetworkManager Wi-Fi Hotspot + HTTP setup server when no Wi-Fi is available."""
+    global _ap_httpd
+    with _ap_lock:
+        if robot["ap_mode"] and _ap_httpd is not None:
+            return
+
+        ap_ip = "10.42.0.1"
+        if not MOCK_HARDWARE and sys.platform.startswith("linux") and shutil.which("nmcli"):
+            log.warning("📶 No Wi-Fi detected! Starting AP Hotspot '%s'...", WIFI_AP_SSID)
+            _run_nmcli(["connection", "down", "Hotspot"])
+            _run_nmcli(["connection", "delete", "Hotspot"])
+            res = _run_nmcli(["device", "wifi", "hotspot", "ifname", "wlan0", "ssid", WIFI_AP_SSID, "password", WIFI_AP_PASS])
+            if res.returncode != 0:
+                log.warning("nmcli hotspot failed: %s", (res.stderr or res.stdout or "").strip())
+                return
+            time.sleep(1.5)
+            ip_out = _run_nmcli(["-g", "IP4.ADDRESS", "device", "show", "wlan0"]).stdout.strip()
+            if ip_out:
+                ap_ip = ip_out.split("/")[0].strip()
+
+        chosen_port = WIFI_AP_PORT
+        for port in dict.fromkeys([WIFI_AP_PORT, 8080, 8081]):
+            try:
+                _ap_httpd = ThreadingHTTPServer(("0.0.0.0", port), _WifiSetupHandler)
+                chosen_port = port
+                break
+            except OSError:
+                continue
+
+        if _ap_httpd:
+            threading.Thread(target=_ap_httpd.serve_forever, daemon=True).start()
+            with state_lock:
+                robot["ap_mode"] = True
+                robot["ap_ip"] = ap_ip
+                robot["ap_port"] = chosen_port
+                if not robot["ap_status"]:
+                    robot["ap_status"] = "Waiting for phone..."
+            log.info("📶 AP Wi-Fi Setup Portal live at http://%s:%d (SSID: %s)", ap_ip, chosen_port, WIFI_AP_SSID)
+
+
+# ==============================================================================
+# 9. GITHUB AUTO-UPDATE & MAIN ENTRY POINT
 # ==============================================================================
 def check_and_apply_git_update() -> bool:
     """Checks origin/main for new commits; if found, pulls and returns True."""
@@ -1178,23 +1425,24 @@ def auto_update_worker():
 
 
 def health_monitor_worker():
-    """Lightweight hardware/software health check for top-bar error icon."""
+    """Lightweight hardware/software health check + auto AP Wi-Fi fallback."""
+    wifi_fail_streak = 0
     while True:
-        # 1. Wi-Fi / Internet check (<1ms socket check)
-        try:
-            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            s.settimeout(0.5)
-            s.connect(("8.8.8.8", 80))
-            s.close()
+        if _check_internet():
+            wifi_fail_streak = 0
             set_error("WIFI", False)
-        except Exception:
+            if robot["ap_mode"]:
+                stop_wifi_ap_portal()
+        else:
             set_error("WIFI", True)
+            if not MOCK_HARDWARE and sys.platform.startswith("linux") and not robot["ap_mode"]:
+                wifi_fail_streak += 1
+                if wifi_fail_streak >= 3:
+                    start_wifi_ap_portal()
 
-        # 2. API Key check
         if genai_client is None:
             set_error("AI", True)
 
-        # 3. Bluetooth & Mic check on Linux while idle
         if not MOCK_HARDWARE and sys.platform.startswith("linux") and robot["state"] == "idle":
             if shutil.which("pactl"):
                 try:
@@ -1211,6 +1459,7 @@ def health_monitor_worker():
 if __name__ == "__main__":
     log.info("Starting Easibot (Model=%s, MOCK=%s, TRIG=GPIO%d, ECHO=GPIO%d)", GEMINI_MODEL, MOCK_HARDWARE, PIN_TRIG, PIN_ECHO)
 
+    force_set_volume(STARTUP_VOLUME_PCT)
     tft_instance = SimpleTFT()
     tft_instance.render_and_push(force=True)
     threading.Thread(target=ultrasonic_worker, daemon=True).start()

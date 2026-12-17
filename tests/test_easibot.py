@@ -54,6 +54,27 @@ class TestEasibot(unittest.TestCase):
         bot.set_error("WIFI", False)
         bot.set_error("BT", False)
 
+        # 4. Wi-Fi AP Setup Screen rendering
+        bot.robot["state"] = "idle"
+        bot.robot["ap_mode"] = True
+        bot.robot["ap_status"] = "Waiting for phone..."
+        tft.render_and_push(force=True)
+        self.assertEqual(tft.last_image.size, (320, 240))
+        bot.robot["ap_mode"] = False
+
+    def test_startup_volume_and_ap_http_server(self):
+        self.assertEqual(bot.STARTUP_VOLUME_PCT, 90)
+        import urllib.request
+        bot.start_wifi_ap_portal()
+        self.assertTrue(bot.robot["ap_mode"])
+        port = bot.robot["ap_port"]
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=3) as resp:
+            self.assertEqual(resp.status, 200)
+            body = resp.read().decode("utf-8")
+            self.assertIn("Easibot Wi-Fi Setup", body)
+        bot.stop_wifi_ap_portal()
+        self.assertFalse(bot.robot["ap_mode"])
+
 
 if __name__ == "__main__":
     unittest.main()
